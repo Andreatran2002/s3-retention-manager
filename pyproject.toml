@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "s3-retention-manager"
+version = "0.1.0"
+description = "S3 object lifecycle management tool with prefix-based retention rules and worker pool concurrency control"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Andrea Tran"},
+]
+
+dependencies = [
+    "boto3>=1.35.0",
+    "click>=8.1.0",
+    "rich>=13.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "moto[s3]>=5.0.0",
+]
+
+[project.scripts]
+s3-retention = "s3_retention.cli:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-v --tb=short"
+
+[tool.coverage.run]
+source = ["s3_retention"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 80
