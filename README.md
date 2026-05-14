@@ -72,6 +72,21 @@ s3-retention rule resume 2
 s3-retention rule delete 3
 ```
 
+### Bulk Rule Generation
+
+```bash
+# Generate a bash script with rules for all sub-prefixes
+s3-retention rule generate s3://fidt-misc/backups/ \
+  --profile cloudflare --retention-days 90
+
+# Save to file, review, then run
+s3-retention rule generate s3://my-bucket/logs/ \
+  --profile prod --retention-days 30 -o add_rules.sh
+
+cat add_rules.sh    # review
+./add_rules.sh      # execute
+```
+
 ### Running Cleanup
 
 ```bash
@@ -99,6 +114,22 @@ s3-retention log list
 
 # View details of a specific execution
 s3-retention log show 42
+```
+
+### Browsing S3
+
+```bash
+# List all buckets in a profile
+s3-retention s3 buckets --profile prod
+
+# List objects at an S3 path
+s3-retention s3 ls s3://my-bucket/ --profile prod
+
+# Browse a specific prefix
+s3-retention s3 ls s3://my-bucket/logs/nginx/ --profile prod
+
+# Show more items (default 100)
+s3-retention s3 ls s3://my-bucket/ --profile prod --max-keys 500
 ```
 
 ### Configuration

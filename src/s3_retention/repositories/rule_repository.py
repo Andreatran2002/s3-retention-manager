@@ -86,19 +86,25 @@ class RuleRepository:
             """UPDATE retention_rules
                SET profile_name = ?, bucket = ?, prefix = ?,
                    retention_days = ?, status = ?,
+                   continuation_token = ?,
                    updated_at = CURRENT_TIMESTAMP
                WHERE id = ?""",
             (rule.profile_name, rule.bucket, rule.prefix,
-             rule.retention_days, rule.status, rule.id),
+             rule.retention_days, rule.status,
+             rule.continuation_token, rule.id),
         )
 
     def delete(self, rule_id: int) -> None:
-        """Soft-delete a retention rule by setting its status to 'deleted'.
+        """Hard-delete a retention rule and its execution logs.
 
         Args:
             rule_id: The rule's primary key.
         """
         self._db.execute(
-            "UPDATE retention_rules SET status = 'deleted', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "DELETE FROM execution_logs WHERE rule_id = ?",
+            (rule_id,),
+        )
+        self._db.execute(
+            "DELETE FROM retention_rules WHERE id = ?",
             (rule_id,),
         )

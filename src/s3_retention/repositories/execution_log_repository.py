@@ -88,6 +88,24 @@ class ExecutionLogRepository:
         )
         return [ExecutionLog.from_row(row) for row in cursor.fetchall()]
 
+    def get_latest_by_rule(self, rule_id: int) -> Optional[ExecutionLog]:
+        """Get the most recent execution log for a specific rule.
+
+        Args:
+            rule_id: The retention rule's primary key.
+
+        Returns:
+            The latest ExecutionLog record, or None if the rule has never been run.
+        """
+        cursor = self._db.execute(
+            "SELECT * FROM execution_logs WHERE rule_id = ? ORDER BY started_at DESC LIMIT 1",
+            (rule_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return ExecutionLog.from_row(row)
+
     def get_recent(self, limit: int = 20) -> List[ExecutionLog]:
         """Get the most recent execution logs.
 

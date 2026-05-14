@@ -99,6 +99,13 @@ class Database:
         if self._conn is None:
             raise RuntimeError("Database not connected. Call connect() first.")
         self._conn.executescript(_SCHEMA_SQL)
+        
+        # Migrations
+        try:
+            self._conn.execute("ALTER TABLE retention_rules ADD COLUMN continuation_token TEXT;")
+            self._conn.commit()
+        except sqlite3.OperationalError:
+            pass # Column already exists
 
     def execute(self, sql: str, params: tuple = ()) -> sqlite3.Cursor:
         """Execute a SQL query and return the cursor.

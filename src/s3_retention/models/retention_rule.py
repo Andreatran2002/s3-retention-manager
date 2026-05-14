@@ -28,9 +28,13 @@ class RetentionRule:
     id: Optional[int] = None
     created_at: Optional[str] = None
     updated_at: Optional[str] = None
+    continuation_token: Optional[str] = None
 
     def is_expired(self, obj_last_modified: datetime) -> bool:
         """Check if an object has exceeded the retention period.
+
+        Handles both timezone-aware and timezone-naive datetimes by
+        normalizing to naive UTC before comparison.
 
         Args:
             obj_last_modified: The object's LastModified timestamp.
@@ -38,7 +42,15 @@ class RetentionRule:
         Returns:
             True if the object is older than ``retention_days``.
         """
-        cutoff = datetime.utcnow() - timedelta(days=self.retention_days)
+        from datetime import timezone
+        # Use timezone-aware UTC now
+        now = datetime.now(timezone.utc)
+        
+        # Ensure obj_last_modified is timezone-aware
+        if obj_last_modified.tzinfo is None:
+            obj_last_modified = obj_last_modified.replace(tzinfo=timezone.utc)
+            
+        cutoff = now - timedelta(days=self.retention_days)
         return obj_last_modified <= cutoff
 
     @classmethod
@@ -60,4 +72,5 @@ class RetentionRule:
             status=row["status"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            continuation_token=row.keys() and "continuation_token" in row.keys() and row["continuation_token"] or None,
         )

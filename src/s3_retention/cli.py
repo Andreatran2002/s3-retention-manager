@@ -60,6 +60,26 @@ def _get_profile_loader(ctx) -> ProfileLoader:
     return ProfileLoader(credentials_path=ctx.obj["credentials_path"])
 
 
+def _parse_s3_uri(uri: str) -> tuple:
+    """Parse an S3 URI into (bucket, prefix).
+
+    Supports formats:
+        s3://bucket/prefix/
+        s3://bucket/
+        s3://bucket
+        bucket/prefix/
+        bucket
+    """
+    uri = uri.strip()
+    if uri.startswith("s3://"):
+        uri = uri[5:]
+
+    parts = uri.split("/", 1)
+    bucket = parts[0]
+    prefix = parts[1] if len(parts) > 1 else ""
+    return bucket, prefix
+
+
 # ──────────────────────────────────────────────
 #  Profile commands
 # ──────────────────────────────────────────────
@@ -151,6 +171,68 @@ def rule_add(ctx, profile_name, bucket, prefix, retention_days):
                        f"[cyan]{bucket}/{prefix}[/cyan] → {retention_days} days")
     finally:
         db.close()
+
+
+@rule.command("generate")
+@click.argument("path")
+@click.option("--profile", "profile_name", required=True, help="AWS profile name.")
+@click.option("--retention-days", required=True, type=int, help="Retention period in days.")
+@click.option("--output", "-o", default=None, help="Write script to file instead of stdout.")
+@click.pass_context
+def rule_generate(ctx, path, profile_name, retention_days, output):
+    """Generate a bash script to add retention rules for all sub-prefixes.
+
+    Scans the given S3 path for sub-directories and outputs a script
+    with one `s3-retention rule add` command per prefix.
+
+    \b
+    Examples:
+        s3-retention rule generate s3://fidt-misc/backups/ --profile cloudflare --retention-days 90
+        s3-retention rule generate s3://fidt-misc/backups/ --profile cloudflare --retention-days 90 -o rules.sh
+    """
+    loader = _get_profile_loader(ctx)
+    profile = loader.load_profile(profile_name)
+    s3_client = profile.get_s3_client()
+
+    bucket, prefix = _parse_s3_uri(path)
+
+    try:
+        response = s3_client.list_objects_v2(
+            Bucket=bucket,
+            Prefix=prefix,
+            Delimiter="/",
+        )
+
+        sub_prefixes = [cp["Prefix"] for cp in response.get("CommonPrefixes", [])]
+
+        if not sub_prefixes:
+            console.print("[dim]No sub-prefixes found.[/dim]")
+            return
+
+        lines = ["#!/usr/bin/env bash", f"# Auto-generated retention rules for s3://{bucket}/{prefix}", f"# Profile: {profile_name} | Retention: {retention_days} days", f"# Generated: {__import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", f"# Sub-prefixes found: {len(sub_prefixes)}", "", "set -euo pipefail", ""]
+
+        for sp in sub_prefixes:
+            lines.append(
+                f's3-retention rule add \\\n'
+                f'  --profile {profile_name} \\\n'
+                f'  --bucket {bucket} \\\n'
+                f'  --prefix "{sp}" \\\n'
+                f'  --retention-days {retention_days}\n'
+            )
+
+        script = "\n".join(lines)
+
+        if output:
+            with open(output, "w") as f:
+                f.write(script)
+            os.chmod(output, 0o755)
+            console.print(f"[green]✅ Script written to {output}[/green] ({len(sub_prefixes)} rules)")
+        else:
+            console.print(script)
+
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
 
 
 @rule.command("list")
@@ -248,15 +330,28 @@ def rule_update(ctx, rule_id, retention_days, status):
 
 
 @rule.command("delete")
-@click.argument("rule_id", type=int)
+@click.argument("rule_id", type=int, required=False)
+@click.option("--all", "delete_all", is_flag=True, help="Delete all rules.")
 @click.pass_context
-def rule_delete(ctx, rule_id):
-    """Soft-delete a retention rule."""
+def rule_delete(ctx, rule_id, delete_all):
+    """Hard-delete a retention rule or all rules from the database completely."""
+    if not rule_id and not delete_all:
+        console.print("[red]Error:[/red] Must provide a rule ID or use --all.")
+        sys.exit(1)
+
     db = _get_db(ctx)
     try:
         repo = RuleRepository(db)
-        repo.delete(rule_id)
-        console.print(f"[green]✅ Rule {rule_id} deleted.[/green]")
+        if delete_all:
+            rules = repo.list_all()
+            deleted_count = 0
+            for r in rules:
+                repo.delete(r.id)
+                deleted_count += 1
+            console.print(f"[green]✅ Hard-deleted {deleted_count} rules from the database.[/green]")
+        else:
+            repo.delete(rule_id)
+            console.print(f"[green]✅ Rule {rule_id} deleted.[/green]")
     finally:
         db.close()
 
@@ -306,8 +401,10 @@ def rule_resume(ctx, rule_id):
 @cli.command("run")
 @click.option("--worker-count", type=int, default=None, help="Number of parallel workers.")
 @click.option("--dry-run", is_flag=True, help="Preview deletions without actually deleting.")
+@click.option("--max-scan-limit", type=int, default=100000, help="Max objects to scan per rule before stopping (prevents infinite loops/OOM).")
+@click.option("--rule-id", type=int, default=None, help="Trigger a specific rule by ID (bypasses 24h skip logic).")
 @click.pass_context
-def run_cmd(ctx, worker_count, dry_run):
+def run_cmd(ctx, worker_count, dry_run, max_scan_limit, rule_id):
     """Run retention enforcement across all active rules."""
     db = _get_db(ctx)
     try:
@@ -326,18 +423,100 @@ def run_cmd(ctx, worker_count, dry_run):
             worker_repo=worker_repo,
             log_repo=log_repo,
             profile_loader=profile_loader,
+            db_path=ctx.obj["db_path"],
         )
 
         if dry_run:
             console.print("[yellow]🔍 DRY RUN MODE — no objects will be deleted[/yellow]\n")
 
-        result = manager.run(dry_run=dry_run)
+        # ── Rich progress tracking ──
+        from threading import Lock
+        from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
 
+        rule_tasks = {}  # rule_id -> task_id
+        rule_stats = {}  # rule_id -> dict of stats
+        lock = Lock()
+
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[bold]{task.description}"),
+            BarColumn(bar_width=30),
+            TextColumn("{task.fields[status]}"),
+            TimeElapsedColumn(),
+            console=console,
+            expand=False,
+        )
+
+        def on_progress(event, data):
+            rule = data.get("rule")
+            if not rule:
+                return
+
+            with lock:
+                if rule.id not in rule_tasks:
+                    task_id = progress.add_task(
+                        f"[cyan]{rule.bucket}/{rule.prefix}[/cyan]",
+                        total=None,
+                        status="[dim]starting…[/dim]",
+                    )
+                    rule_tasks[rule.id] = task_id
+                    rule_stats[rule.id] = {"scanned": 0, "deleted": 0, "chunk_deleted": 0}
+
+                task_id = rule_tasks[rule.id]
+                stats = rule_stats[rule.id]
+
+            if event == "scan_start":
+                # Only update status if we haven't scanned much, to avoid flickering
+                if stats["scanned"] == 0:
+                    progress.update(task_id, status="[yellow]🔍 scanning…[/yellow]")
+            elif event == "scan_page":
+                chunk_scanned = data.get("scanned", 0)
+                total_scanned = stats["scanned"] + chunk_scanned
+                # For UI stability, we don't show chunk_expired because we accumulate deleted instead.
+                progress.update(
+                    task_id,
+                    status=f"[yellow]🔍 scanned {total_scanned:,}[/yellow]",
+                )
+            elif event == "scan_done":
+                expired = data.get("expired_count", 0)
+                if expired > 0:
+                    progress.update(task_id, status=f"[red]🗑  deleting chunk...[/red]")
+            elif event == "delete_batch":
+                chunk_deleted = data.get("deleted", 0)
+                total_deleted = stats["deleted"] + chunk_deleted
+                progress.update(
+                    task_id, status=f"[red]🗑  deleted {total_deleted:,}[/red]"
+                )
+            elif event == "chunk_done":
+                stats["scanned"] += data.get("scanned", 0)
+                stats["deleted"] += data.get("deleted", 0)
+                # Keep it spinning while we transition to the next chunk
+                progress.update(task_id, status=f"[yellow]⏳ next chunk...[/yellow]")
+            elif event == "done":
+                # Emitted by WorkerPoolManager when no more chunks
+                progress.update(
+                    task_id, total=1, completed=1,
+                    status=f"[green]✅ done — scanned {stats['scanned']:,}, deleted {stats['deleted']:,}[/green]",
+                )
+            elif event == "error":
+                err = data.get("error", "unknown")
+                progress.update(task_id, total=1, completed=1,
+                                status=f"[red]❌ {err[:60]}[/red]")
+
+        with progress:
+            result = manager.run(
+                dry_run=dry_run,
+                on_progress=on_progress,
+                max_scan_limit=max_scan_limit,
+                rule_id=rule_id,
+            )
+
+        console.print()
         if result.skipped:
             console.print(f"[yellow]⏭️  Skipped:[/yellow] {result.reason}")
         else:
             console.print(
-                f"\n[green]✅ Completed:[/green] {result.rules_processed} rules processed, "
+                f"[green]✅ Completed:[/green] {result.rules_processed} rules processed, "
                 f"{result.total_deleted} objects deleted"
             )
             if result.errors:
@@ -539,24 +718,42 @@ def s3():
     pass
 
 
-def _parse_s3_uri(uri: str) -> tuple:
-    """Parse an S3 URI into (bucket, prefix).
 
-    Supports formats:
-        s3://bucket/prefix/
-        s3://bucket/
-        s3://bucket
-        bucket/prefix/
-        bucket
-    """
-    uri = uri.strip()
-    if uri.startswith("s3://"):
-        uri = uri[5:]
 
-    parts = uri.split("/", 1)
-    bucket = parts[0]
-    prefix = parts[1] if len(parts) > 1 else ""
-    return bucket, prefix
+@s3.command("buckets")
+@click.option("--profile", "profile_name", required=True, help="AWS profile name.")
+@click.pass_context
+def s3_buckets(ctx, profile_name):
+    """List all S3 buckets for a profile."""
+    loader = _get_profile_loader(ctx)
+    profile = loader.load_profile(profile_name)
+    s3_client = profile.get_s3_client()
+
+    try:
+        response = s3_client.list_buckets()
+        buckets = response.get("Buckets", [])
+
+        if not buckets:
+            console.print("[dim]No buckets found.[/dim]")
+            return
+
+        table = Table(title=f"S3 Buckets ({profile_name})")
+        table.add_column("#", style="dim", justify="right")
+        table.add_column("Bucket Name", style="cyan bold")
+        table.add_column("Created", style="green")
+
+        for i, b in enumerate(buckets, 1):
+            created = b.get("CreationDate", "")
+            if hasattr(created, "strftime"):
+                created = created.strftime("%Y-%m-%d %H:%M:%S")
+            table.add_row(str(i), b["Name"], str(created))
+
+        console.print(table)
+        console.print(f"\n  [dim]{len(buckets)} bucket(s)[/dim]")
+
+    except Exception as e:
+        console.print(f"[red]Error:[/red] {e}")
+        sys.exit(1)
 
 
 @s3.command("ls")

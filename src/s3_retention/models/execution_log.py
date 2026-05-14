@@ -41,12 +41,20 @@ class ExecutionLog:
         Returns:
             An ExecutionLog instance.
         """
+        started_at = row["started_at"]
+        if isinstance(started_at, str):
+            started_at = datetime.fromisoformat(started_at)
+
+        finished_at = row["finished_at"]
+        if isinstance(finished_at, str):
+            finished_at = datetime.fromisoformat(finished_at)
+
         return cls(
             id=row["id"],
             rule_id=row["rule_id"],
             worker_id=row["worker_id"],
-            started_at=row["started_at"],
-            finished_at=row["finished_at"],
+            started_at=started_at,
+            finished_at=finished_at,
             objects_scanned=row["objects_scanned"],
             objects_deleted=row["objects_deleted"],
             status=row["status"],
